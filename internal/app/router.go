@@ -1,6 +1,7 @@
 package app
 
 import (
+	"io/fs"
 	"net"
 	"net/http"
 	"net/netip"
@@ -14,6 +15,7 @@ import (
 	"github.com/liguangsheng/wildtoken/internal/appstate"
 	"github.com/liguangsheng/wildtoken/internal/handlers"
 	"github.com/liguangsheng/wildtoken/internal/middleware"
+	"github.com/liguangsheng/wildtoken/web"
 )
 
 // noStoreCacheControl keeps the console and its assets from being cached, so an
@@ -31,7 +33,7 @@ func NewRouter(state *appstate.State) http.Handler {
 	})
 	router.Get("/console", serveConsoleHTML)
 	router.Mount("/console/assets", noStore(http.StripPrefix("/console/assets",
-		http.FileServer(http.Dir(filepath.Join("web", "dist", "assets"))))))
+		consoleAssets())))
 	router.Get("/api/themes", handlers.ListPublicThemePacks(state))
 
 	router.Mount("/static", noStore(http.StripPrefix("/static",
@@ -200,16 +202,32 @@ func allowAnyOrigin(next http.Handler) http.Handler {
 	})
 }
 
-// serveConsoleHTML serves the console from web/dist.
+// consoleAssets serves the console's bundle.
+//
+// The built console is embedded in the binary (see package web); a build without
+// one falls back to `web/dist/assets` on disk, which is what a `go run` from a
+// checkout with an unbuilt or freshly built frontend uses. Both are no-store, so
+// an upgraded build is picked up on the next request.
+func consoleAssets() http.Handler {
+	if assets, ok := web.Assets(); ok {
+		if sub, err := fs.Sub(assets, "assets"); err == nil {
+			return noDirectoryListing(http.FileServer(http.FS(sub)))
+		}
+	}
+	return noDirectoryListing(http.FileServer(http.Dir(filepath.Join("web", "dist", "assets"))))
+}
+
+// serveConsoleHTML serves the console's index.html.
 //
 // The build output lives under web/dist; the bundle's asset paths are already
-// prefixed with /console/ by Vite's base setting. A missing build is reported
-// rather than served as an empty page, so the cause is visible instead of
-// looking like a blank console.
+// prefixed with /console/ by Vite's base setting. The embedded copy is used when
+// the binary was built with one, and the directory on disk otherwise, so a
+// checkout that just ran the frontend build still serves it without relinking.
+// A missing build is reported rather than served as an empty page, so the cause
+// is visible instead of looking like a blank console.
 func serveConsoleHTML(w http.ResponseWriter, r *http.Request) {
-	index := filepath.Join("web", "dist", "index.html")
-	html, err := os.ReadFile(index)
-	if err != nil {
+	html, ok := consoleIndex()
+	if !ok {
 		w.WriteHeader(http.StatusNotFound)
 		w.Write([]byte("Console build not found; run npm run build in web/"))
 		return
@@ -217,6 +235,19 @@ func serveConsoleHTML(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("content-type", "text/html; charset=utf-8")
 	w.Header().Set("cache-control", noStoreCacheControl)
 	w.Write(html)
+}
+
+func consoleIndex() ([]byte, bool) {
+	if assets, ok := web.Assets(); ok {
+		if html, err := fs.ReadFile(assets, "index.html"); err == nil {
+			return html, true
+		}
+	}
+	html, err := os.ReadFile(filepath.Join("web", "dist", "index.html"))
+	if err != nil {
+		return nil, false
+	}
+	return html, true
 }
 
 // AdminURLFromSettings builds the browser-facing console URL.

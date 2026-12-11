@@ -46,5 +46,8 @@ Thumbs.db
 
 # React 控制台的依赖与构建产物（构建在 Docker 阶段或本地 npm run build 产出）
 /web/node_modules/
-/web/dist/
+# 忽略 dist 的内容而不是目录本身：目录整个被忽略时，下面的 ! 规则无法把占位
+# 文件取回来，而没有占位文件 go:embed 在干净检出上会编译失败（CI 没有 Node 工具链）。
+/web/dist/*
+!/web/dist/.gitkeep
 /web/*.tsbuildinfo
