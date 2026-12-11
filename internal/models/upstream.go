@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/url"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -11,18 +12,21 @@ import (
 
 // UpstreamRow mirrors a row of the `upstreams` table.
 type UpstreamRow struct {
-	ID                int64
-	Name              string
-	BaseURL           string
-	APIKey            *string
-	ModelNames        string // JSON array string "[]"
-	ModelPrefixes     string // JSON array string "[]"
-	ModelMappings     string // JSON object string "{}"
-	EffortMappings    string // JSON object string "{}"
-	Priority          int32
-	Weight            int64
-	AutoWeightEnabled int64 // 0 or 1
-	Enabled           int64 // 0 or 1
+	ID             int64
+	Name           string
+	BaseURL        string
+	APIKey         *string
+	ModelNames     string // JSON array string "[]"
+	ModelPrefixes  string // JSON array string "[]"
+	ModelMappings  string // JSON object string "{}"
+	EffortMappings string // JSON object string "{}"
+	// StatusCodeMappings rewrites the status code a client receives, as a JSON
+	// object keyed by the upstream's code ("429":"503").
+	StatusCodeMappings string // JSON object string "{}"
+	Priority           int32
+	Weight             int64
+	AutoWeightEnabled  int64 // 0 or 1
+	Enabled            int64 // 0 or 1
 	// Archived parks a channel out of routing without deleting it, and is why
 	// enabled is forced to 0 while it is set.
 	Archived int64 // 0 or 1
@@ -50,14 +54,19 @@ type UpstreamIn struct {
 	// for into the value this channel's upstream should be sent, keyed by the
 	// downstream value in lower case ("max" -> "xhigh"). An effort with no
 	// entry here is forwarded unchanged.
-	EffortMappings    map[string]string `json:"effort_mappings"`
-	Priority          int32             `json:"priority"`
-	Weight            int64             `json:"weight"`
-	AutoWeightEnabled bool              `json:"auto_weight_enabled"`
-	Enabled           bool              `json:"enabled"`
-	ExtraHeaders      map[string]string `json:"extra_headers"`
-	TimeoutSeconds    *float64          `json:"timeout_seconds"`
-	RateLimit         *string           `json:"rate_limit"`
+	EffortMappings map[string]string `json:"effort_mappings"`
+	// StatusCodeMappings rewrites the status code this channel's clients see,
+	// keyed by the code the upstream answered with ("429" -> 503). Routing,
+	// channel health and the log keep the upstream's own verdict; only the code
+	// written back to the caller changes.
+	StatusCodeMappings StatusCodeMappings `json:"status_code_mappings"`
+	Priority           int32             `json:"priority"`
+	Weight             int64             `json:"weight"`
+	AutoWeightEnabled  bool              `json:"auto_weight_enabled"`
+	Enabled            bool              `json:"enabled"`
+	ExtraHeaders       map[string]string `json:"extra_headers"`
+	TimeoutSeconds     *float64          `json:"timeout_seconds"`
+	RateLimit          *string           `json:"rate_limit"`
 	// GroupIDs are the groups this channel serves. An empty selection falls
 	// back to the default group, because a channel in no group is unreachable.
 	GroupIDs []int64 `json:"group_ids"`
@@ -70,15 +79,16 @@ type UpstreamIn struct {
 // DefaultUpstreamIn supplies the field defaults serde applied when a key is absent.
 func DefaultUpstreamIn() UpstreamIn {
 	return UpstreamIn{
-		ModelNames:        []string{},
-		ModelPrefixes:     []string{},
-		ModelMappings:     map[string]string{},
-		EffortMappings:    map[string]string{},
-		Priority:          100,
-		Weight:            100,
-		AutoWeightEnabled: true,
-		Enabled:           true,
-		ExtraHeaders:      map[string]string{},
+		ModelNames:         []string{},
+		ModelPrefixes:      []string{},
+		ModelMappings:      map[string]string{},
+		EffortMappings:     map[string]string{},
+		StatusCodeMappings: StatusCodeMappings{},
+		Priority:           100,
+		Weight:             100,
+		AutoWeightEnabled:  true,
+		Enabled:            true,
+		ExtraHeaders:       map[string]string{},
 	}
 }
 
@@ -128,6 +138,9 @@ func (u *UpstreamIn) Validate() error {
 		return err
 	}
 	if err := u.normalizeEffortMappings(); err != nil {
+		return err
+	}
+	if err := u.normalizeStatusCodeMappings(); err != nil {
 		return err
 	}
 	return nil
@@ -180,6 +193,147 @@ func (u *UpstreamIn) normalizeEffortMappings() error {
 	}
 	u.EffortMappings = normalized
 	return nil
+}
+
+const (
+	// StatusCodeMappingMaxEntries bounds how many status rewrites a channel
+	// stores. A chain that needs more than this is not configured, it is
+	// transcribed.
+	StatusCodeMappingMaxEntries = 64
+)
+
+// StatusCodeMappings rewrites the status code a client receives, keyed by the
+// code the upstream answered with: {"429": 503}.
+//
+// The stored form is an object of numbers. Numeric strings are accepted on the
+// way in because the console's text field, an export written by hand and an
+// older row all produce them, and refusing a quote would fail a whole channel
+// over punctuation. Everything written back out is a number.
+type StatusCodeMappings map[string]int
+
+// UnmarshalJSON accepts both `{"429":503}` and `{"429":"503"}`.
+func (m *StatusCodeMappings) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*m = nil
+		return nil
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &raw); err != nil {
+		return err
+	}
+	parsed := make(StatusCodeMappings, len(raw))
+	for key, value := range raw {
+		code, err := parseStatusCodeValue(value)
+		if err != nil {
+			return ErrString("status_code_mappings value for " + key + " is not an HTTP status code")
+		}
+		parsed[key] = code
+	}
+	*m = parsed
+	return nil
+}
+
+func parseStatusCodeValue(raw json.RawMessage) (int, error) {
+	// Quotes come off before the padding is trimmed: the console's text field
+	// sends " 503 " and trimming first would leave the spaces inside the quotes
+	// for Atoi to choke on.
+	text := strings.Trim(strings.TrimSpace(string(raw)), `"`)
+	return strconv.Atoi(strings.TrimSpace(text))
+}
+
+// statusCodeTargetAllowed reports whether a rewrite may land on this code.
+//
+// 204, 205, 206 and 304 are excluded because those codes promise a body-less or
+// partial response: rewriting a failed request onto one of them would tell the
+// client "no content" about a request that has an error body to read.
+func statusCodeTargetAllowed(code int) bool {
+	if code < 200 || code > 599 {
+		return false
+	}
+	switch code {
+	case 204, 205, 206, 304:
+		return false
+	}
+	return true
+}
+
+// normalizeStatusCodeMappings trims the stored rewrites and refuses anything
+// that would not make sense as a rewrite.
+//
+// Keys are the codes the upstream answered with — a failure range starting at
+// 201, because rewriting a success is not a use this gateway has. Values are what
+// the client should see instead. A row with an empty side is dropped rather than
+// refused, for the same reason effort mappings do it: the console sends the whole
+// table on every save, and a half-typed row must not refuse the rest of the form.
+func (u *UpstreamIn) normalizeStatusCodeMappings() error {
+	if len(u.StatusCodeMappings) == 0 {
+		return nil
+	}
+	if len(u.StatusCodeMappings) > StatusCodeMappingMaxEntries {
+		return ErrString("status_code_mappings must have at most 64 entries")
+	}
+
+	normalized := make(StatusCodeMappings, len(u.StatusCodeMappings))
+	for from, target := range u.StatusCodeMappings {
+		key := strings.TrimSpace(from)
+		if key == "" {
+			continue
+		}
+		source, err := strconv.Atoi(key)
+		if err != nil {
+			return ErrString("status_code_mappings keys must be HTTP status codes, got " + key)
+		}
+		if source < 201 || source > 599 {
+			return ErrString("status_code_mappings source must be between 201 and 599, got " + key)
+		}
+		if !statusCodeTargetAllowed(target) {
+			return ErrString("status_code_mappings target must be between 200 and 599, excluding 204, 205, 206 and 304, got " + strconv.Itoa(target))
+		}
+		canonical := strconv.Itoa(source)
+		if existing, present := normalized[canonical]; present && existing != target {
+			return ErrString("status_code_mappings has conflicting entries for " + canonical)
+		}
+		normalized[canonical] = target
+	}
+	u.StatusCodeMappings = normalized
+	return nil
+}
+
+// RewriteStatusCode applies the channel's rewrite table and returns the code to
+// write back to the client. A code with no entry is returned unchanged.
+//
+// Routing already happened by the time this runs: the attempt was judged, the
+// channel's health recorded and the log entry written with the upstream's own
+// code. Only what the caller reads is rewritten, so a channel configured to
+// answer 503 for a 429 still counts as rate-limited for routing — it just stops
+// telling the client so.
+func RewriteStatusCode(mappings StatusCodeMappings, code int) int {
+	if len(mappings) == 0 {
+		return code
+	}
+	if target, ok := mappings[strconv.Itoa(code)]; ok && statusCodeTargetAllowed(target) {
+		return target
+	}
+	return code
+}
+
+// ParseStatusCodeMappings reads a stored rewrite table. A malformed table is an
+// empty one: a channel keeps routing with the codes its upstream sends rather
+// than failing every request it serves.
+func ParseStatusCodeMappings(raw string) StatusCodeMappings {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "{}" || trimmed == "null" {
+		return nil
+	}
+	var parsed StatusCodeMappings
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return nil
+	}
+	if len(parsed) == 0 {
+		return nil
+	}
+	return parsed
 }
 
 // ValidateBaseURL checks that a channel's base URL is one the proxy can build a
@@ -243,6 +397,9 @@ func (u *UpstreamIn) Normalize() {
 	if u.EffortMappings == nil {
 		u.EffortMappings = map[string]string{}
 	}
+	if u.StatusCodeMappings == nil {
+		u.StatusCodeMappings = StatusCodeMappings{}
+	}
 	if u.ExtraHeaders == nil {
 		u.ExtraHeaders = map[string]string{}
 	}
@@ -263,8 +420,8 @@ type UpstreamUpdate struct {
 // null: that is how unlimited is said.
 var upstreamUpdateRequired = []string{
 	"name", "base_url", "model_names", "model_prefixes", "model_mappings",
-	"effort_mappings", "priority", "weight", "auto_weight_enabled", "enabled",
-	"extra_headers", "rate_limit", "group_ids",
+	"effort_mappings", "status_code_mappings", "priority", "weight",
+	"auto_weight_enabled", "enabled", "extra_headers", "rate_limit", "group_ids",
 }
 
 // upstreamUpdateOptional may be left out: a missing key, timeout or archive
@@ -335,18 +492,21 @@ func (u *UpstreamPriorityIn) Value() (int32, error) {
 
 // UpstreamOut is the list representation; the API key is never included.
 type UpstreamOut struct {
-	ID                int64             `json:"id"`
-	Name              string            `json:"name"`
-	BaseURL           string            `json:"base_url"`
-	APIKeySet         bool              `json:"api_key_set"`
-	ModelNames        []string          `json:"model_names"`
-	ModelPrefixes     []string          `json:"model_prefixes"`
-	ModelMappings     map[string]string `json:"model_mappings"`
-	EffortMappings    map[string]string `json:"effort_mappings"`
-	Priority          int32             `json:"priority"`
-	Weight            int64             `json:"weight"`
-	AutoWeightEnabled bool              `json:"auto_weight_enabled"`
-	Enabled           bool              `json:"enabled"`
+	ID             int64             `json:"id"`
+	Name           string            `json:"name"`
+	BaseURL        string            `json:"base_url"`
+	APIKeySet      bool              `json:"api_key_set"`
+	ModelNames     []string          `json:"model_names"`
+	ModelPrefixes  []string          `json:"model_prefixes"`
+	ModelMappings  map[string]string `json:"model_mappings"`
+	EffortMappings map[string]string `json:"effort_mappings"`
+	// StatusCodeMappings is what the console renders in the channel's status
+	// code table, keyed by the upstream code.
+	StatusCodeMappings StatusCodeMappings `json:"status_code_mappings"`
+	Priority           int32              `json:"priority"`
+	Weight             int64             `json:"weight"`
+	AutoWeightEnabled  bool              `json:"auto_weight_enabled"`
+	Enabled            bool              `json:"enabled"`
 	// Archived is why an archived channel also reads as disabled: parking one
 	// out of routing turns it off.
 	Archived                       bool              `json:"archived"`
@@ -373,21 +533,24 @@ type ExportUpstreamsRequest struct {
 
 // ChannelExportItem is one channel in an export document.
 type ChannelExportItem struct {
-	Name              string            `json:"name"`
-	BaseURL           string            `json:"base_url"`
-	APIKey            *string           `json:"api_key,omitempty"`
-	ModelNames        []string          `json:"model_names"`
-	ModelPrefixes     []string          `json:"model_prefixes"`
-	ModelMappings     map[string]string `json:"model_mappings"`
-	EffortMappings    map[string]string `json:"effort_mappings,omitempty"`
-	Priority          int32             `json:"priority"`
-	Weight            int64             `json:"weight"`
-	AutoWeightEnabled bool              `json:"auto_weight_enabled"`
-	Enabled           bool              `json:"enabled"`
-	ExtraHeaders      map[string]string `json:"extra_headers"`
-	TimeoutSeconds    *float64          `json:"timeout_seconds"`
-	RateLimit         *string           `json:"rate_limit,omitempty"`
-	GroupIDs          []int64           `json:"group_ids"`
+	Name           string            `json:"name"`
+	BaseURL        string            `json:"base_url"`
+	APIKey         *string           `json:"api_key,omitempty"`
+	ModelNames     []string          `json:"model_names"`
+	ModelPrefixes  []string          `json:"model_prefixes"`
+	ModelMappings  map[string]string `json:"model_mappings"`
+	EffortMappings map[string]string `json:"effort_mappings,omitempty"`
+	// StatusCodeMappings travels with an export so a restored channel keeps the
+	// codes its clients were given.
+	StatusCodeMappings StatusCodeMappings `json:"status_code_mappings,omitempty"`
+	Priority           int32             `json:"priority"`
+	Weight             int64             `json:"weight"`
+	AutoWeightEnabled  bool              `json:"auto_weight_enabled"`
+	Enabled            bool              `json:"enabled"`
+	ExtraHeaders       map[string]string `json:"extra_headers"`
+	TimeoutSeconds     *float64          `json:"timeout_seconds"`
+	RateLimit          *string           `json:"rate_limit,omitempty"`
+	GroupIDs           []int64           `json:"group_ids"`
 	// GroupNames name the same groups. Ids differ between instances, so an
 	// import binds by name when it has one; GroupIDs serve older documents.
 	GroupNames []string `json:"group_names,omitempty"`
@@ -408,15 +571,16 @@ func (c *ChannelExportItem) UnmarshalJSON(data []byte) error {
 	type plain ChannelExportItem
 	defaults := DefaultUpstreamIn()
 	item := plain{
-		ModelNames:        defaults.ModelNames,
-		ModelPrefixes:     defaults.ModelPrefixes,
-		ModelMappings:     defaults.ModelMappings,
-		EffortMappings:    defaults.EffortMappings,
-		Priority:          defaults.Priority,
-		Weight:            defaults.Weight,
-		AutoWeightEnabled: defaults.AutoWeightEnabled,
-		Enabled:           defaults.Enabled,
-		ExtraHeaders:      defaults.ExtraHeaders,
+		ModelNames:         defaults.ModelNames,
+		ModelPrefixes:      defaults.ModelPrefixes,
+		ModelMappings:      defaults.ModelMappings,
+		EffortMappings:     defaults.EffortMappings,
+		StatusCodeMappings: defaults.StatusCodeMappings,
+		Priority:           defaults.Priority,
+		Weight:             defaults.Weight,
+		AutoWeightEnabled:  defaults.AutoWeightEnabled,
+		Enabled:            defaults.Enabled,
+		ExtraHeaders:       defaults.ExtraHeaders,
 	}
 	if err := json.Unmarshal(data, &item); err != nil {
 		return err
@@ -473,6 +637,7 @@ type UpstreamDetailOut struct {
 	ModelPrefixes                  []string          `json:"model_prefixes"`
 	ModelMappings                  map[string]string `json:"model_mappings"`
 	EffortMappings                 map[string]string `json:"effort_mappings"`
+	StatusCodeMappings             StatusCodeMappings `json:"status_code_mappings"`
 	Priority                       int32             `json:"priority"`
 	Weight                         int64             `json:"weight"`
 	AutoWeightEnabled              bool              `json:"auto_weight_enabled"`

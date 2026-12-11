@@ -753,7 +753,11 @@ func writeProxiedResponse(w http.ResponseWriter, response *proxy.Response) {
 		}
 		header.Set(name, value)
 	}
-	w.WriteHeader(response.Status)
+	// The rewrite lands here and only here: the attempt was already judged, the
+	// channel's health recorded and the log entry written with the upstream's
+	// own code. A channel configured to answer 503 for a 429 keeps counting as
+	// rate-limited for routing; it just stops telling the caller so.
+	w.WriteHeader(models.RewriteStatusCode(response.StatusCodeMappings, response.Status))
 
 	flusher, canFlush := w.(http.Flusher)
 	buffer := make([]byte, 32*1024)

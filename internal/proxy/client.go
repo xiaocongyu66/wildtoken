@@ -363,9 +363,17 @@ func PrepareRequest(downstreamHeaders http.Header, upstream *models.UpstreamRow,
 
 // Response is a proxied upstream response. Body must always be closed.
 type Response struct {
+	// Status is the code the upstream answered with, and the one every routing
+	// and health decision was already made on. It is deliberately not the code
+	// the client sees: StatusCodeMappings is applied where the response is
+	// written downstream, so a channel that reports 429 still counts as a rate
+	// limit for retries and its own health.
 	Status  int
 	Headers map[string]string
 	Body    io.ReadCloser
+	// StatusCodeMappings are the channel's downstream rewrites, nil when it has
+	// none. See models.RewriteStatusCode.
+	StatusCodeMappings models.StatusCodeMappings
 }
 
 // Deps are the shared services a proxied request needs.
@@ -489,7 +497,8 @@ func ProxyRequest(ctx context.Context, deps Deps, policy AutoWeightPolicy,
 			requestCtx.LogBodyMaxBytes, captureBytes, entry, deps, policy, autoWeightEnabled, upstream.ID,
 			prepared.UpstreamBody)
 		attempt.streaming.Store(true)
-		return &Response{Status: status, Headers: responseHeaders, Body: stream}, nil
+		return &Response{Status: status, Headers: responseHeaders, Body: stream,
+			StatusCodeMappings: models.ParseStatusCodeMappings(upstream.StatusCodeMappings)}, nil
 	}
 
 	bodyBytes, observation, err := readResponseBody(response.Body, start, attempt.extend)
@@ -583,9 +592,10 @@ func ProxyRequest(ctx context.Context, deps Deps, policy AutoWeightPolicy,
 	// response has reached the client at all, so a client that leaves during
 	// delivery would be recorded as having received what the upstream sent.
 	return &Response{
-		Status:  status,
-		Headers: responseHeaders,
-		Body:    newBufferedStream(ctx, bodyBytes, entry, deps, statusCode),
+		Status:             status,
+		Headers:            responseHeaders,
+		Body:               newBufferedStream(ctx, bodyBytes, entry, deps, statusCode),
+		StatusCodeMappings: models.ParseStatusCodeMappings(upstream.StatusCodeMappings),
 	}, nil
 }
 

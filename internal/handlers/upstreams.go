@@ -89,6 +89,22 @@ func parseJSONMap(stored, column string) (map[string]string, error) {
 	return values, nil
 }
 
+// parseStatusCodeMappings decodes the stored status-code rewrites.
+//
+// It is not parseJSONMap: this column stores numbers, and a row written by the
+// console or by hand may spell them as strings. models.StatusCodeMappings
+// accepts both, so the channel does not fail to load over a quoted digit.
+func parseStatusCodeMappings(stored string) (models.StatusCodeMappings, error) {
+	values := models.StatusCodeMappings{}
+	if strings.TrimSpace(stored) == "" {
+		return values, nil
+	}
+	if err := json.Unmarshal([]byte(stored), &values); err != nil {
+		return nil, apperr.BadRequest("channel status_code_mappings JSON is invalid: " + err.Error())
+	}
+	return values, nil
+}
+
 func validateOverrides(overrides map[string]string) error {
 	if err := proxy.ValidateHeaderOverrides(overrides); err != nil {
 		return apperr.BadRequest(err.Error())
@@ -613,6 +629,11 @@ func AdminGetUpstream(state *appstate.State) http.HandlerFunc {
 			apperr.WriteError(w, err)
 			return
 		}
+		statusCodeMappings, err := parseStatusCodeMappings(row.StatusCodeMappings)
+		if err != nil {
+			apperr.WriteError(w, err)
+			return
+		}
 
 		extraHeaders, err := parseExtraHeaders(row.ExtraHeaders)
 		if err != nil {
@@ -644,6 +665,7 @@ func AdminGetUpstream(state *appstate.State) http.HandlerFunc {
 			ModelPrefixes:                  modelPrefixes,
 			ModelMappings:                  modelMappings,
 			EffortMappings:                 effortMappings,
+			StatusCodeMappings:             statusCodeMappings,
 			Priority:                       row.Priority,
 			Weight:                         row.Weight,
 			AutoWeightEnabled:              row.AutoWeightEnabled == 1,
@@ -1701,22 +1723,23 @@ func AdminExportUpstreams(state *appstate.State) http.HandlerFunc {
 				}
 			}
 			item := models.ChannelExportItem{
-				Name:              out.Name,
-				BaseURL:           out.BaseURL,
-				ModelNames:        out.ModelNames,
-				ModelPrefixes:     out.ModelPrefixes,
-				ModelMappings:     out.ModelMappings,
-				EffortMappings:    out.EffortMappings,
-				Priority:          out.Priority,
-				Weight:            out.Weight,
-				AutoWeightEnabled: out.AutoWeightEnabled,
-				Enabled:           out.Enabled,
-				ExtraHeaders:      out.ExtraHeaders,
-				TimeoutSeconds:    &timeout,
-				RateLimit:         out.RateLimit,
-				GroupIDs:          out.GroupIDs,
-				GroupNames:        names,
-				Archived:          &archived,
+				Name:               out.Name,
+				BaseURL:            out.BaseURL,
+				ModelNames:         out.ModelNames,
+				ModelPrefixes:      out.ModelPrefixes,
+				ModelMappings:      out.ModelMappings,
+				EffortMappings:     out.EffortMappings,
+				StatusCodeMappings: out.StatusCodeMappings,
+				Priority:           out.Priority,
+				Weight:             out.Weight,
+				AutoWeightEnabled:  out.AutoWeightEnabled,
+				Enabled:            out.Enabled,
+				ExtraHeaders:       out.ExtraHeaders,
+				TimeoutSeconds:     &timeout,
+				RateLimit:          out.RateLimit,
+				GroupIDs:           out.GroupIDs,
+				GroupNames:         names,
+				Archived:           &archived,
 
 				EnabledBeforeArchive: out.EnabledBeforeArchive,
 			}
@@ -1813,22 +1836,23 @@ func AdminImportUpstreams(state *appstate.State) http.HandlerFunc {
 		for _, item := range req.Channels {
 			// Convert to UpstreamIn
 			input := models.UpstreamIn{
-				Name:              item.Name,
-				BaseURL:           item.BaseURL,
-				APIKey:            item.APIKey,
-				ModelNames:        item.ModelNames,
-				ModelPrefixes:     item.ModelPrefixes,
-				ModelMappings:     item.ModelMappings,
-				EffortMappings:    item.EffortMappings,
-				Priority:          item.Priority,
-				Weight:            item.Weight,
-				AutoWeightEnabled: item.AutoWeightEnabled,
-				Enabled:           item.Enabled,
-				ExtraHeaders:      item.ExtraHeaders,
-				TimeoutSeconds:    item.TimeoutSeconds,
-				RateLimit:         item.RateLimit,
-				GroupIDs:          item.GroupIDs,
-				Archived:          item.Archived,
+				Name:               item.Name,
+				BaseURL:            item.BaseURL,
+				APIKey:             item.APIKey,
+				ModelNames:         item.ModelNames,
+				ModelPrefixes:      item.ModelPrefixes,
+				ModelMappings:      item.ModelMappings,
+				EffortMappings:     item.EffortMappings,
+				StatusCodeMappings: item.StatusCodeMappings,
+				Priority:           item.Priority,
+				Weight:             item.Weight,
+				AutoWeightEnabled:  item.AutoWeightEnabled,
+				Enabled:            item.Enabled,
+				ExtraHeaders:       item.ExtraHeaders,
+				TimeoutSeconds:     item.TimeoutSeconds,
+				RateLimit:          item.RateLimit,
+				GroupIDs:           item.GroupIDs,
+				Archived:           item.Archived,
 			}
 			// Archived in the same transaction as the write, the channel
 			// remembers this as what unarchiving restores.

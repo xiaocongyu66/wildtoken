@@ -20,6 +20,7 @@ export interface UpstreamPayload {
   model_prefixes: string[];
   model_mappings: Record<string, string>;
   effort_mappings: Record<string, string>;
+  status_code_mappings: Record<string, string>;
   priority: number;
   weight: number;
   auto_weight_enabled: boolean;
@@ -173,6 +174,7 @@ interface FormState {
   fixedWeight: boolean;
   extraHeaders: string;
   effortMappings: string;
+  statusCodeMappings: string;
   rateLimit: string;
 }
 
@@ -195,6 +197,7 @@ function emptyForm(): FormState {
     fixedWeight: false,
     extraHeaders: "",
     effortMappings: "",
+    statusCodeMappings: "",
     rateLimit: "",
   };
 }
@@ -219,6 +222,7 @@ function formFromUpstream(upstream: Upstream): FormState {
     fixedWeight: !upstream.auto_weight_enabled,
     extraHeaders: joinHeaderLines(upstream.extra_headers ?? {}),
     effortMappings: joinMappingLines(upstream.effort_mappings ?? {}),
+    statusCodeMappings: joinMappingLines(upstream.status_code_mappings ?? {}),
     rateLimit: upstream.rate_limit ?? "",
   };
 }
@@ -239,6 +243,9 @@ function payloadFromForm(form: FormState): UpstreamPayload {
         ([key, value]): [string, string] => [key.toLowerCase(), value],
       ),
     ),
+    /* 状态码是按码值匹配的，键值都原样提交：后端会把 " 429 " 收紧成 "429"，
+       前后端都折一次反而容易对不上。 */
+    status_code_mappings: parseMappingLines(form.statusCodeMappings, "状态码映射"),
     priority: requiredNumber(form.priority, "优先级"),
     weight: requiredNumber(form.weight, "基础权重"),
     // UI 勾的是「固定权重」，后端要的是「自动权重」。
@@ -343,6 +350,7 @@ export function UpstreamDialog({
       Boolean(
         upstream &&
           (Object.keys(upstream.effort_mappings ?? {}).length ||
+            Object.keys(upstream.status_code_mappings ?? {}).length ||
             Object.keys(upstream.extra_headers ?? {}).length ||
             upstream.rate_limit),
       ),
@@ -835,6 +843,25 @@ export function UpstreamDialog({
               />
               <span className="field-hint">
                 每行一条「下游 =&gt; 渠道」，用于上游不支持某个思考强度时改写。未列出的强度原样转发。
+              </span>
+            </label>
+
+            <label className="field">
+              <span className="field-label">状态码映射（可选）</span>
+              <textarea
+                rows={3}
+                spellCheck={false}
+                value={form.statusCodeMappings}
+                onChange={(event) => set("statusCodeMappings", event.target.value)}
+                placeholder={"429 => 503\n502 => 503"}
+              />
+              <span className="field-hint">
+                每行一条「上游状态码 =&gt; 客户端状态码」，把渠道返回的失败码改写成你希望下游看到的码。
+                路由重试、渠道健康评分和日志仍按上游本来的状态码，只有写给客户端的那个号会变。
+              </span>
+              <span className="field-hint">
+                上游码取 201–599；目标码取 200–599，且不能用 204、205、206、304
+                ——这些码表示没有正文或只有部分内容，改写过去会让客户端读不到错误说明。
               </span>
             </label>
 

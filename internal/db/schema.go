@@ -115,6 +115,12 @@ func Init(ctx context.Context, db *sql.DB) error {
 		// so a row created by an older schema reads as "forward unchanged"
 		// rather than as a JSON parse failure.
 		{"effort_mappings", "TEXT NOT NULL DEFAULT '{}'"},
+		// Status-code rewrites, as a JSON object keyed by the code the upstream
+		// answered with ({"429":"503"}). Routing and channel health are decided
+		// before this applies, so it only changes what the caller reads. The
+		// default is an empty object: a row from an older schema reads as
+		// "forward the upstream's code" rather than as a parse failure.
+		{"status_code_mappings", "TEXT NOT NULL DEFAULT '{}'"},
 		// A channel taken out of routing without being deleted. Archiving sets
 		// enabled = 0 and stashes what it was here, so unarchiving restores that
 		// instead of assuming the channel used to route. NULL means "not

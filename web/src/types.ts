@@ -13,6 +13,8 @@ export interface Upstream {
   model_prefixes: string[];
   model_mappings: Record<string, string>;
   effort_mappings: Record<string, string>;
+  /** 键是上游返回的状态码，值是客户端看到的状态码。 */
+  status_code_mappings: Record<string, string>;
   priority: number;
   weight: number;
   auto_weight_enabled: boolean;
@@ -130,6 +132,7 @@ export interface ChannelExportItem {
   model_prefixes: string[];
   model_mappings: Record<string, string>;
   effort_mappings?: Record<string, string>;
+  status_code_mappings?: Record<string, string>;
   priority: number;
   weight: number;
   auto_weight_enabled: boolean;

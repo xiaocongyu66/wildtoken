@@ -12,7 +12,8 @@ import (
 )
 
 const upstreamColumns = `id, name, base_url, api_key, model_names, model_prefixes,
-    model_mappings, effort_mappings, priority, weight, auto_weight_enabled, enabled,
+    model_mappings, effort_mappings, status_code_mappings, priority, weight,
+    auto_weight_enabled, enabled,
     archived, archived_prev_enabled,
     extra_headers, timeout_seconds, rate_limit, created_at, updated_at`
 
@@ -50,9 +51,11 @@ func scanUpstreamRow(row interface{ Scan(...any) error }) (models.UpstreamRow, e
 	// have written a NULL into it, and scanning that straight into a string
 	// fails the whole query rather than the one channel.
 	var effortMappings sql.NullString
+	// status_code_mappings is read the same way, for the same reason.
+	var statusCodeMappings sql.NullString
 	err := row.Scan(&upstream.ID, &upstream.Name, &upstream.BaseURL, &apiKey,
 		&upstream.ModelNames, &upstream.ModelPrefixes, &upstream.ModelMappings,
-		&effortMappings, &upstream.Priority, &upstream.Weight,
+		&effortMappings, &statusCodeMappings, &upstream.Priority, &upstream.Weight,
 		&upstream.AutoWeightEnabled, &upstream.Enabled, &upstream.Archived,
 		&upstream.ArchivedPrevEnabled, &upstream.ExtraHeaders,
 		&upstream.TimeoutSeconds, &rateLimit, &upstream.CreatedAt, &upstream.UpdatedAt)
@@ -68,6 +71,10 @@ func scanUpstreamRow(row interface{ Scan(...any) error }) (models.UpstreamRow, e
 	upstream.EffortMappings = "{}"
 	if effortMappings.Valid && effortMappings.String != "" {
 		upstream.EffortMappings = effortMappings.String
+	}
+	upstream.StatusCodeMappings = "{}"
+	if statusCodeMappings.Valid && statusCodeMappings.String != "" {
+		upstream.StatusCodeMappings = statusCodeMappings.String
 	}
 	return upstream, nil
 }
@@ -256,11 +263,12 @@ func GetUpstreamByName(ctx context.Context, db *sql.DB, name string) (models.Ups
 // because every one of them is a string: a pair swapped at a call site would
 // compile, and would quietly store a channel's headers as its model list.
 type encodedCollections struct {
-	Names          string
-	Prefixes       string
-	ModelMappings  string
-	EffortMappings string
-	Headers        string
+	Names              string
+	Prefixes           string
+	ModelMappings      string
+	EffortMappings     string
+	StatusCodeMappings string
+	Headers            string
 }
 
 // encodeUpstreamCollections serializes the JSON-backed columns.
@@ -285,6 +293,9 @@ func encodeUpstreamCollections(input *models.UpstreamIn) (encodedCollections, er
 		return encoded, err
 	}
 	if encoded.EffortMappings, err = encode(input.EffortMappings); err != nil {
+		return encoded, err
+	}
+	if encoded.StatusCodeMappings, err = encode(input.StatusCodeMappings); err != nil {
 		return encoded, err
 	}
 	encoded.Headers, err = encode(input.ExtraHeaders)
@@ -324,11 +335,13 @@ func CreateUpstream(ctx context.Context, db *sql.DB, input *models.UpstreamIn) (
 
 	result, err := tx.ExecContext(ctx, `INSERT INTO upstreams
         (name, base_url, api_key, model_names, model_prefixes, model_mappings,
-         effort_mappings, priority, weight, auto_weight_enabled, enabled,
+         effort_mappings, status_code_mappings, priority, weight,
+         auto_weight_enabled, enabled,
          extra_headers, timeout_seconds, rate_limit, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))`,
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))`,
 		input.Name, input.BaseURL, input.APIKey, encoded.Names, encoded.Prefixes,
-		encoded.ModelMappings, encoded.EffortMappings, input.Priority, input.Weight,
+		encoded.ModelMappings, encoded.EffortMappings, encoded.StatusCodeMappings,
+		input.Priority, input.Weight,
 		boolToInt64(input.AutoWeightEnabled), boolToInt64(input.Enabled),
 		encoded.Headers, timeout, rateLimit)
 	if err != nil {
@@ -432,12 +445,14 @@ func UpdateUpstream(ctx context.Context, db *sql.DB, id int64, input *models.Ups
 	_, err = tx.ExecContext(ctx, `UPDATE upstreams
         SET name = ?, base_url = ?, api_key = ?,
             model_names = ?, model_prefixes = ?, model_mappings = ?,
-            effort_mappings = ?, priority = ?, weight = ?, auto_weight_enabled = ?,
+            effort_mappings = ?, status_code_mappings = ?, priority = ?, weight = ?,
+            auto_weight_enabled = ?,
             enabled = CASE WHEN archived = 1 THEN 0 ELSE ? END, extra_headers = ?,
             timeout_seconds = ?, rate_limit = ?, updated_at = datetime('now')
         WHERE id = ?`,
 		input.Name, input.BaseURL, apiKey, encoded.Names, encoded.Prefixes,
-		encoded.ModelMappings, encoded.EffortMappings, input.Priority, input.Weight,
+		encoded.ModelMappings, encoded.EffortMappings, encoded.StatusCodeMappings,
+		input.Priority, input.Weight,
 		boolToInt64(input.AutoWeightEnabled), boolToInt64(input.Enabled),
 		encoded.Headers, timeout, rateLimit, id)
 	if err != nil {
