@@ -425,8 +425,14 @@ func usageFromCompletion(usage openai.CompletionUsage) openaiUsageFields {
 			"cache_write_tokens", "cache_creation_tokens", "cache_creation")
 	}
 	if fields.cached == nil {
+		// DeepSeek reports the cache split at the top level of usage, as
+		// `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens`, rather than
+		// under `prompt_tokens_details`. The SDK models neither, so an upstream
+		// that speaks DeepSeek's shape read as "no cache" on every request
+		// while `prompt_tokens` still counted the hit tokens — the session
+		// looked uncached and every prompt looked fully billed.
 		fields.cached = firstExtraUsageInt64(usage.JSON.ExtraFields,
-			"cache_read_input_tokens", "cache_read_tokens")
+			"prompt_cache_hit_tokens", "cache_read_input_tokens", "cache_read_tokens")
 	}
 	if fields.cached == nil || fields.cacheWrite == nil {
 		// Some gateways use input_tokens_details (or input_token_details)

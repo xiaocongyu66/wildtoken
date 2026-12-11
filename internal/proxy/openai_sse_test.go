@@ -157,6 +157,32 @@ func TestChatInputTokensDetailsAliasesAreRead(t *testing.T) {
 	})
 }
 
+// DeepSeek reports the cache split at the top level of usage as
+// prompt_cache_hit_tokens / prompt_cache_miss_tokens, with no
+// prompt_tokens_details at all. The hit count is the cached prompt share.
+func TestChatDeepSeekCacheHitIsRead(t *testing.T) {
+	body := []byte(`data: {"id":"x","object":"chat.completion.chunk","choices":[],` +
+		`"usage":{"completion_tokens":658,"completion_tokens_details":{"reasoning_tokens":613},` +
+		`"prompt_cache_hit_tokens":1024,"prompt_cache_miss_tokens":76,` +
+		`"prompt_tokens":1100,"total_tokens":1758}}` + "\n\n" +
+		`data: [DONE]` + "\n\n")
+
+	assertUsage(t, ExtractUsage(body, "text/event-stream"), map[string]any{
+		"prompt": int32(1100), "completion": int32(658), "total": int32(1758),
+		"prompt_cached": int32(1024), "completion_reason": int32(613),
+	})
+
+	// A miss with no hit is a real zero, not a missing report: DeepSeek sends
+	// both counters on every round, and reading them as absent would leave a
+	// fully-cached session indistinguishable from an uncached one.
+	missOnly := []byte(`{"usage":{"prompt_tokens":76,"completion_tokens":658,` +
+		`"total_tokens":734,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":76}}`)
+	assertUsage(t, ExtractUsage(missOnly, "application/json"), map[string]any{
+		"prompt": int32(76), "completion": int32(658), "total": int32(734),
+		"prompt_cached": int32(0),
+	})
+}
+
 // A bare delta.text is still a visible token.
 func TestSDKSeesDeltaTextAsTheFirstToken(t *testing.T) {
 	line := []byte(`data: {"object":"chat.completion.chunk","choices":[{"delta":{"text":"hi"}}]}` + "\n")
